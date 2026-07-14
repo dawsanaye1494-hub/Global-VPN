@@ -58,14 +58,21 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
 
     private var pendingServer: VpnServer? = null
+    private val isVpnRegistered = mutableStateOf(false)
+
+    override fun onResume() {
+        super.onResume()
+        isVpnRegistered.value = VpnService.prepare(this) == null
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
+            isVpnRegistered.value = true
             val server = pendingServer
             if (server != null) {
-                startVpnConnection(server)
+                startVpnConnection(server, false)
             } else {
                 Toast.makeText(this, "No server selected", Toast.LENGTH_SHORT).show()
             }
@@ -84,6 +91,7 @@ class MainActivity : ComponentActivity() {
                 val viewModel: VpnViewModel = viewModel()
                 val connectionState by viewModel.connectionState.collectAsState()
                 val selectedServer by viewModel.selectedServer.collectAsState()
+                val lowestLatencyServer by viewModel.lowestLatencyServer.collectAsState()
                 val filteredServers by viewModel.filteredServers.collectAsState()
                 val bytesReceived by viewModel.bytesReceived.collectAsState()
                 val bytesSent by viewModel.bytesSent.collectAsState()
@@ -96,6 +104,7 @@ class MainActivity : ComponentActivity() {
                 
                 val pingState by viewModel.pingState.collectAsState()
                 val isPingingAll by viewModel.isPingingAll.collectAsState()
+                val isEmulatorMode by viewModel.isEmulatorMode.collectAsState()
 
                 var showServerSheet by remember { mutableStateOf(false) }
 
@@ -128,6 +137,7 @@ class MainActivity : ComponentActivity() {
                                 .fillMaxWidth(),
                             contentAlignment = Alignment.Center
                         ) {
+                            val isRegistered by remember { isVpnRegistered }
                             VpnControllerLayout(
                                 connectionState = connectionState,
                                 selectedServer = selectedServer,
@@ -137,15 +147,49 @@ class MainActivity : ComponentActivity() {
                                 bytesReceived = bytesReceived,
                                 bytesSent = bytesSent,
                                 pingState = pingState,
+                                isEmulatorMode = isEmulatorMode,
+                                isVpnRegistered = isRegistered,
                                 onPingTap = {
                                     selectedServer?.let { viewModel.runPingTest(it.ip) }
                                 },
-                                onConnectTap = {
-                                    val server = selectedServer
-                                    if (server == null) {
-                                        Toast.makeText(this@MainActivity, "Please select a server first", Toast.LENGTH_SHORT).show()
+                                onToggleMode = {
+                                    viewModel.toggleEmulatorMode()
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        if (isEmulatorMode) "Switched to Real Phone VPN Profile Mode!" else "Switched to Simulated Emulator Mode!",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                onRegisterVpn = {
+                                    if (isEmulatorMode) {
+                                        viewModel.toggleEmulatorMode()
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Switched to Real Phone Mode!",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    val vpnIntent = VpnService.prepare(this@MainActivity)
+                                    if (vpnIntent != null) {
+                                        vpnPermissionLauncher.launch(vpnIntent)
                                     } else {
-                                        handleVpnToggle(server, connectionState == LocalVpnService.VpnConnectionState.CONNECTED)
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Global VPN is already added to your phone's VPN settings!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        isVpnRegistered.value = true
+                                    }
+                                },
+                                onConnectTap = {
+                                    val server = selectedServer ?: viewModel.servers.value.firstOrNull()
+                                    if (server != null) {
+                                        if (selectedServer == null) {
+                                            viewModel.selectServer(server)
+                                        }
+                                        handleVpnToggle(server, connectionState == LocalVpnService.VpnConnectionState.CONNECTED, isEmulatorMode)
+                                    } else {
+                                        Toast.makeText(this@MainActivity, "No server available.", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             )
@@ -164,6 +208,7 @@ class MainActivity : ComponentActivity() {
                         ServerSelectionSheet(
                             servers = filteredServers,
                             selectedServer = selectedServer,
+                            lowestLatencyServer = lowestLatencyServer,
                             searchQuery = searchQuery,
                             connectionHistory = connectionHistory,
                             isPingingAll = isPingingAll,
@@ -172,7 +217,7 @@ class MainActivity : ComponentActivity() {
                             onServerSelected = { server ->
                                 if (connectionState == LocalVpnService.VpnConnectionState.CONNECTED) {
                                     Toast.makeText(this@MainActivity, "Disconnecting current VPN first...", Toast.LENGTH_SHORT).show()
-                                    handleVpnToggle(server, true)
+                                    handleVpnToggle(server, true, isEmulatorMode)
                                 }
                                 viewModel.selectServer(server)
                             },
@@ -185,26 +230,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleVpnToggle(server: VpnServer, isConnected: Boolean) {
+    private fun handleVpnToggle(server: VpnServer, isConnected: Boolean, isEmulatorMode: Boolean) {
         if (isConnected) {
             val intent = Intent(this, LocalVpnService::class.java).apply {
                 action = LocalVpnService.ACTION_DISCONNECT
             }
             startService(intent)
         } else {
-            // Bypass VpnService.prepare() to prevent system overlays/permissions blocking the virtual/cloud emulator stream.
-            // Directly start our simulated VPN service for perfect responsiveness.
-            startVpnConnection(server)
+            if (isEmulatorMode) {
+                // Directly start simulated VPN service to protect cloud streaming emulator link
+                startVpnConnection(server, true)
+            } else {
+                // Real device mode: check for VPN profile system permission
+                pendingServer = server
+                val vpnIntent = VpnService.prepare(this)
+                if (vpnIntent != null) {
+                    vpnPermissionLauncher.launch(vpnIntent)
+                } else {
+                    startVpnConnection(server, false)
+                }
+            }
         }
     }
 
-    private fun startVpnConnection(server: VpnServer) {
+    private fun startVpnConnection(server: VpnServer, isEmulatorMode: Boolean) {
         val intent = Intent(this, LocalVpnService::class.java).apply {
             action = LocalVpnService.ACTION_CONNECT
             putExtra(LocalVpnService.EXTRA_SERVER_IP, server.ip)
             putExtra(LocalVpnService.EXTRA_SERVER_NAME, server.displayName)
             putExtra(LocalVpnService.EXTRA_SERVER_COUNTRY, server.countryLong)
             putExtra(LocalVpnService.EXTRA_SERVER_COUNTRY_CODE, server.countryShort)
+            putExtra(LocalVpnService.EXTRA_EMULATOR_MODE, isEmulatorMode)
         }
         startService(intent)
     }
@@ -279,7 +335,11 @@ fun VpnControllerLayout(
     bytesReceived: Long,
     bytesSent: Long,
     pingState: VpnViewModel.PingTestState,
+    isEmulatorMode: Boolean,
+    isVpnRegistered: Boolean,
     onPingTap: () -> Unit,
+    onToggleMode: () -> Unit,
+    onRegisterVpn: () -> Unit,
     onConnectTap: () -> Unit
 ) {
     Column(
@@ -392,6 +452,49 @@ fun VpnControllerLayout(
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        // Device Mode Indicator badge & interactive Switch
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(SurfaceElevated.copy(alpha = 0.5f))
+                .clickable { onToggleMode() }
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .testTag("device_mode_toggle"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = if (isEmulatorMode) Icons.Default.Cloud else Icons.Default.PhoneAndroid,
+                contentDescription = "Device Mode Icon",
+                tint = if (isEmulatorMode) WarmOrange else NeonCyan,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (isEmulatorMode) "EMULATOR MODE (SIMULATED)" else "REAL PHONE MODE (SYSTEM VPN)",
+                color = TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.5.sp
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = "Change mode icon",
+                tint = TextSecondary.copy(alpha = 0.5f),
+                modifier = Modifier.size(10.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        if (!isVpnRegistered) {
+            SystemVpnNoticeCard(
+                onRegisterClick = onRegisterVpn
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+        }
+
         // Central Connect Button Component with active state animations and loading spinner
         CentralConnectButton(
             connectionState = connectionState,
@@ -431,6 +534,76 @@ fun VpnControllerLayout(
                 total = bytesSent,
                 isDownload = false
             )
+        }
+    }
+}
+
+@Composable
+fun SystemVpnNoticeCard(
+    onRegisterClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        border = BorderStroke(1.dp, WarmOrange.copy(alpha = 0.5f))
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(WarmOrange.copy(alpha = 0.15f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = "VPN Registration Required",
+                    tint = WarmOrange,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Setting ထဲတွင် VPN Profile အပ်ရန်",
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Global VPN ကို ဖုန်း Setting စာရင်းထဲသို့ ထည့်သွင်းရန် အောက်ပါခလုတ်ကို နှိပ်ပါ။",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onRegisterClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmOrange),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Add VPN Icon",
+                        tint = CosmicDark,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "VPN Profile အပ်မည် (Add VPN)",
+                        color = CosmicDark,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
     }
 }
@@ -488,6 +661,7 @@ fun RowScope.SpeedTelemetryCard(
 fun BottomDashboardPane(
     servers: List<VpnServer>,
     selectedServer: VpnServer?,
+    lowestLatencyServer: VpnServer?,
     searchQuery: String,
     connectionHistory: List<VpnHistory>,
     isPingingAll: Boolean,
@@ -528,6 +702,7 @@ fun BottomDashboardPane(
             ServerSelectorContent(
                 servers = servers,
                 selectedServer = selectedServer,
+                lowestLatencyServer = lowestLatencyServer,
                 searchQuery = searchQuery,
                 isPingingAll = isPingingAll,
                 onSearchQueryChange = onSearchQueryChange,
@@ -591,6 +766,7 @@ fun TabHeaderItem(
 fun ServerSelectorContent(
     servers: List<VpnServer>,
     selectedServer: VpnServer?,
+    lowestLatencyServer: VpnServer?,
     searchQuery: String,
     isPingingAll: Boolean,
     onSearchQueryChange: (String) -> Unit,
@@ -759,6 +935,28 @@ fun ServerSelectorContent(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // If there's an identified lowest latency server, display it at the absolute top as a featured card
+                lowestLatencyServer?.let { bestServer ->
+                    item(key = "featured_optimal_server") {
+                        Column {
+                            Text(
+                                text = "RECOMMENDED OPTIMAL SERVER (LOWEST LATENCY)",
+                                color = GlowGreen,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.2.sp,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+                            )
+                            LowestLatencyCard(
+                                server = bestServer,
+                                isSelected = selectedServer?.ip == bestServer.ip,
+                                onClick = { onServerSelected(bestServer) }
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+                    }
+                }
+
                 // Group servers by region
                 val grouped = filteredByRegion.groupBy { it.region }
                 grouped.forEach { (regionName, regionServers) ->
@@ -790,6 +988,7 @@ fun ServerSelectorContent(
                         ServerRowItem(
                             server = server,
                             isSelected = isSelected,
+                            isLowestLatency = server.ip == lowestLatencyServer?.ip,
                             onClick = { onServerSelected(server) }
                         )
                     }
@@ -803,11 +1002,14 @@ fun ServerSelectorContent(
 fun ServerRowItem(
     server: VpnServer,
     isSelected: Boolean,
+    isLowestLatency: Boolean = false,
     onClick: () -> Unit
 ) {
-    val borderColor = if (isSelected) NeonCyan else SurfaceElevated
+    val borderColor = if (isSelected) NeonCyan else if (isLowestLatency) GlowGreen.copy(alpha = 0.5f) else SurfaceElevated
     val backgroundBrush = if (isSelected) {
         Brush.linearGradient(colors = listOf(SurfaceElevated, CosmicDark))
+    } else if (isLowestLatency) {
+        Brush.linearGradient(colors = listOf(GlowGreen.copy(alpha = 0.03f), SurfaceDark))
     } else {
         Brush.linearGradient(colors = listOf(SurfaceDark, SurfaceDark))
     }
@@ -836,12 +1038,31 @@ fun ServerRowItem(
             )
 
             Column {
-                Text(
-                    text = server.displayName,
-                    color = TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = server.displayName,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    if (isLowestLatency) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(GlowGreen.copy(alpha = 0.12f))
+                                .border(0.5.dp, GlowGreen.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "⚡ BEST PING",
+                                color = GlowGreen,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "IP: ${server.ip}",
@@ -871,8 +1092,112 @@ fun ServerRowItem(
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = "${server.ping} ms",
-                    color = TextSecondary,
+                    color = if (isLowestLatency) GlowGreen else TextSecondary,
+                    fontWeight = if (isLowestLatency) FontWeight.Bold else FontWeight.Normal,
                     fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun LowestLatencyCard(
+    server: VpnServer,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val borderColor = if (isSelected) NeonCyan else GlowGreen.copy(alpha = 0.7f)
+    val backgroundBrush = if (isSelected) {
+        Brush.linearGradient(colors = listOf(SurfaceElevated, CosmicDark))
+    } else {
+        Brush.linearGradient(colors = listOf(GlowGreen.copy(alpha = 0.05f), SurfaceDark))
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .border(1.5.dp, borderColor, RoundedCornerShape(16.dp)),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(backgroundBrush)
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Flag Emoji
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(GlowGreen.copy(alpha = 0.1f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = server.flagEmoji,
+                        fontSize = 30.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(GlowGreen)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "⚡ RECOMMENDED OPTIMAL",
+                                color = Color.White,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "${server.countryLong} ${server.displayName}",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 15.sp
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "IP: ${server.ip} • Host: ${server.displayHostName}",
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Latency / Speed Metric
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = "${server.ping} ms",
+                    color = GlowGreen,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Text(
+                    text = String.format("%.1f Mbps", server.speedMbps),
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
         }
@@ -1126,6 +1451,7 @@ fun SelectedServerFooter(
 fun ServerSelectionSheet(
     servers: List<VpnServer>,
     selectedServer: VpnServer?,
+    lowestLatencyServer: VpnServer?,
     searchQuery: String,
     connectionHistory: List<VpnHistory>,
     isPingingAll: Boolean,
@@ -1160,6 +1486,7 @@ fun ServerSelectionSheet(
             BottomDashboardPane(
                 servers = servers,
                 selectedServer = selectedServer,
+                lowestLatencyServer = lowestLatencyServer,
                 searchQuery = searchQuery,
                 connectionHistory = connectionHistory,
                 isPingingAll = isPingingAll,

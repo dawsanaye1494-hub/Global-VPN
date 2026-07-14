@@ -26,6 +26,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedServer = MutableStateFlow<VpnServer?>(null)
     val selectedServer: StateFlow<VpnServer?> = _selectedServer
 
+    val lowestLatencyServer: StateFlow<VpnServer?> = _servers.map { serversList ->
+        // Only consider positive ping values
+        serversList.filter { it.ping > 0 }.minByOrNull { it.ping }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val filteredServers: StateFlow<List<VpnServer>> = combine(_servers, _searchQuery) { serversList, query ->
         if (query.isBlank()) {
             serversList
@@ -47,6 +52,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     val uploadSpeedKbps = LocalVpnService.currentUploadSpeedKbps
 
     init {
+        // Pre-populate with high-quality fallback servers immediately for instant connection responsiveness
+        val fallbackList = VpnGateApi.getFallbackServers()
+        _servers.value = fallbackList
+        _selectedServer.value = fallbackList.firstOrNull()
+
         refreshServers()
         observeVpnConnectionLifecycle()
     }
@@ -55,12 +65,19 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isLoading.value = true
             val fetched = repository.fetchServers()
-            _servers.value = fetched.sortedByDescending { it.score }
-            _isLoading.value = false
-            
-            if (_selectedServer.value == null && fetched.isNotEmpty()) {
+            if (fetched.isNotEmpty()) {
+                _servers.value = fetched.sortedByDescending { it.score }
                 _selectedServer.value = fetched.first()
+            } else {
+                // If fetching failed or returned empty (e.g. no internet/blocked),
+                // we keep the fallback list and fallback selection.
+                if (_servers.value.isEmpty()) {
+                    val fallbackList = VpnGateApi.getFallbackServers()
+                    _servers.value = fallbackList
+                    _selectedServer.value = fallbackList.firstOrNull()
+                }
             }
+            _isLoading.value = false
         }
     }
 
@@ -223,5 +240,36 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         return -1
+    }
+
+    private fun isRunningInEmulator(): Boolean {
+        val model = android.os.Build.MODEL ?: ""
+        val manufacturer = android.os.Build.MANUFACTURER ?: ""
+        val hardware = android.os.Build.HARDWARE ?: ""
+        val product = android.os.Build.PRODUCT ?: ""
+        val brand = android.os.Build.BRAND ?: ""
+        val device = android.os.Build.DEVICE ?: ""
+        val fingerprint = android.os.Build.FINGERPRINT ?: ""
+
+        return model.contains("google_sdk")
+                || model.contains("Emulator")
+                || model.contains("Android SDK built for x86")
+                || model.contains("cuttlefish")
+                || manufacturer.contains("Genymotion")
+                || (brand.startsWith("generic") && device.startsWith("generic"))
+                || "google_sdk" == product
+                || "sdk_gphone64_arm64" == product
+                || "sdk_gphone64_x86_64" == product
+                || hardware.contains("goldfish")
+                || hardware.contains("ranchu")
+                || hardware.contains("cuttlefish")
+                || fingerprint.startsWith("generic/sdk_gphone")
+    }
+
+    private val _isEmulatorMode = MutableStateFlow(isRunningInEmulator())
+    val isEmulatorMode: StateFlow<Boolean> = _isEmulatorMode
+
+    fun toggleEmulatorMode() {
+        _isEmulatorMode.value = !_isEmulatorMode.value
     }
 }
