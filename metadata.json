@@ -1,0 +1,6 @@
+{
+  "name": "Global VPN",
+  "description": "High-speed free global VPN servers from open-source protocols with a clean one-tap connection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
